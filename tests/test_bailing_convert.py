@@ -11,7 +11,7 @@ pytest.importorskip("transformers")
 pytest.importorskip("ttf.q38.moe")
 from transformers import CONFIG_MAPPING
 
-from ttfconv.arch import hf_class
+from ttfconv.arch import cpu_reference_kernels, hf_class, restore_kernels
 from ttfconv.bailing import convert as C
 
 SEQ, EVAL = 32, 2
@@ -41,8 +41,10 @@ def model_dir(tmp_path_factory):
     data = np.random.default_rng(0).integers(2, 512, 4096, dtype=np.uint32)
     data.tofile(d / "data.bin")
     ids = torch.from_numpy(data[-EVAL * SEQ:].astype(np.int64)).view(EVAL, SEQ)
+    cpu_reference_kernels()                              # the reference forward runs on CPU tensors
     with torch.no_grad():
         ref = float(m(input_ids=ids, labels=ids).loss)
+    restore_kernels()
     return d, ref
 
 
@@ -51,7 +53,8 @@ def run(d, out, *extra):
             "--mb", "2", "--rank", "4", "--chunk", "2", "--experts-pass", "2", "--device", "cpu", *extra])
 
 
-@pytest.mark.parametrize("extra", [(), ("--no-fold",), ("--pool", "1", "--frank", "4", "--experts-host", "--router-fit")])
+@pytest.mark.parametrize("extra", [(), ("--no-fold",), ("--pool", "1", "--frank", "4", "--experts-host", "--router-fit"),
+                                   ("--cd", "8")])
 def test_converts_and_resumes(model_dir, tmp_path, extra):
     d, ref = model_dir
     out = tmp_path / "out"
@@ -73,3 +76,25 @@ def test_converts_and_resumes(model_dir, tmp_path, extra):
     if "--frank" in extra:      # the float adapter is stored, and it lowers the error the ternary one left
         gu = er["mlp.experts.gate_up_proj"]
         assert L["mlp.experts.gate_up_proj"]["fa"].shape[-1] == 4 and gu["float"] <= gu["adapter"]
+
+
+def test_cd_lowers_the_output_error():
+    """coordinate descent after GPTQ: trits stay in {-1, 0, 1}, the output error |W - W^|_H falls, and with enough
+    sweeps no single trit step lowers it further (before the scale refit)"""
+    from ttfconv.q38.convert import als_b, gptq_b, cd_b
+    g = torch.Generator().manual_seed(0)
+    E, N, K = 2, 24, 48
+    W = torch.randn(E, N, K, generator=g)
+    X = torch.randn(E, 400, K, generator=g) @ torch.randn(E, K, K, generator=g) * 0.3
+    H = X.transpose(1, 2) @ X / 400
+
+    def err(T, a, c):
+        R = W - a[..., None] * c[:, None] * T.float()
+        return float(((R @ H) * R).sum())
+    T, a, c = als_b(W)
+    T, a = gptq_b(W, H, a, c, damp=0.0)
+    T2, a2 = cd_b(W, H, T, a, c, 1000, damp=0.0)
+    assert set(T2.unique().tolist()) <= {-1, 0, 1}
+    assert err(T2, a2, c) < 0.99 * err(T, a, c)
+    T3, _ = cd_b(W, H, T2, a, c, 1000, damp=0.0)        # from the converged trits at the pre-refit scales: no step left
+    assert torch.equal(T3, T2)

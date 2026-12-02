@@ -145,11 +145,50 @@ def beta_nnz(T):
 
 
 @torch.no_grad()
-def convert_group(W, Hc, mu, ra, damp):
-    """W [E, N, K] fp32, Hc [E, K, K] centred covariance, mu [E, K] -> (state dict pieces, W^ [E, N, K], errors)"""
+def cd_b(W, H, T, a, c, sweeps, damp=0.01):
+    """greedy coordinate descent on the trits after GPTQ (the flip refinement of MACaQ, arXiv 2611.10649, on the
+    ternary grid), batched over E: in each sweep every row moves the one trit whose step to a neighbouring value lowers
+    its output error |r|_H^2 most (rows are independent at fixed scales); a row leaves the active set once no step
+    lowers it; at most `sweeps` sweeps, then the row scales are refit in output space. W [E, N, K], H [E, K, K]
+    (centred), T int8, a [E, N], c [E, K] -> (T int8, a)"""
+    E, N, K = W.shape
+    Hc = H * c[:, :, None] * c[:, None, :]
+    Hc = Hc + torch.diag_embed(damp * torch.diagonal(Hc, dim1=-2, dim2=-1).mean(-1, keepdim=True).expand(-1, K))
+    d = torch.diagonal(Hc, dim1=-2, dim2=-1)                                  # [E, K]
+    Wc = W / c[:, None, :]
+    Tf = T.float().reshape(E * N, K)
+    G = ((Wc - a[..., None] * T.float()) @ Hc).reshape(E * N, K)              # r H per row
+    af = a.reshape(-1)
+    act = torch.arange(E * N, device=W.device)
+    for _ in range(sweeps):
+        e, t, g, ar = act // N, Tf[act], G[act], af[act][:, None]
+        q = ar * ar * d[e]                                                    # a^2 H_jj
+        up = torch.where(t < 1, q - 2 * ar * g, torch.inf)                    # the change of |r|_H^2 for t_j + 1
+        dn = torch.where(t > -1, q + 2 * ar * g, torch.inf)                   # and for t_j - 1
+        s = torch.where(up <= dn, 1.0, -1.0)
+        best, j = torch.minimum(up, dn).min(1)
+        ok = best < -1e-7 * q.mean(1)
+        if not bool(ok.any()):
+            break
+        act, e, j, s = act[ok], e[ok], j[ok], s[ok].gather(1, j[ok][:, None])[:, 0]
+        Tf[act, j] += s
+        G[act] -= (af[act] * s)[:, None] * Hc[e, j]                           # r loses a s on column j
+        del t, g, q, up, dn, best, ok
+    T = Tf.reshape(E, N, K)
+    TH = T @ Hc
+    an = ((Wc @ Hc) * T).sum(-1) / (TH * T).sum(-1).clamp_min(1e-30)
+    return T.to(torch.int8), torch.where(an > 0, an, a)
+
+
+@torch.no_grad()
+def convert_group(W, Hc, mu, ra, damp, cd=0):
+    """W [E, N, K] fp32, Hc [E, K, K] centred covariance, mu [E, K] -> (state dict pieces, W^ [E, N, K], errors);
+    cd: sweeps of coordinate descent on the trits after GPTQ (0: none)"""
     E, N, K = W.shape
     T, a, c = als_b(W)
     T, a = gptq_b(W, Hc, a, c, damp=damp)
+    if cd:
+        T, a = cd_b(W, Hc, T, a, c, cd, damp)
     Tf = T.float()
     beta = beta_nnz(T)
     r = a / beta[:, None]

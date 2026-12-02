@@ -331,7 +331,7 @@ def convert_layer(m, a, h, hq, hf, dev, dt, ho=None, hfc=None):
             if Hpool is not None:   # an expert with few tokens leans on the layer's pooled covariance
                 wp = (a.pool * d / (a.pool * d + st.cnt[e0:e1].float().to(dev)))[:, None, None]
                 Hc = (1 - wp) * Hc + wp * Hpool
-            o, Wh, er = convert_group(W, Hc, mu, a.rank, 0.05 if int(st.cnt[e0:e1].min()) < 2 * d else 0.01)
+            o, Wh, er = convert_group(W, Hc, mu, a.rank, 0.05 if int(st.cnt[e0:e1].min()) < 2 * d else 0.01, a.cd)
             if a.frank:
                 fa, fb, Wh, ef = float_adapter(W, Wh, Hc, a.frank)
                 fl["a"].append(fa); fl["b"].append(fb); fl["e"].append(ef)
@@ -353,7 +353,7 @@ def convert_layer(m, a, h, hq, hf, dev, dt, ho=None, hfc=None):
             e1 = min(e0 + a.chunk, E)
             W = ex.down_proj[e0:e1].to(dev).float()
             Hc, mu = (t.to(dev) for t in Sdn.centred(e0, e1)[:2])
-            o, Wh, er = convert_group(W, Hc, mu, a.rank, 0.01)
+            o, Wh, er = convert_group(W, Hc, mu, a.rank, 0.01, a.cd)
             if a.frank:
                 fa, fb, Wh, ef = float_adapter(W, Wh, Hc, a.frank)
                 fl["a"].append(fa); fl["b"].append(fb); fl["e"].append(ef)
@@ -371,7 +371,7 @@ def convert_layer(m, a, h, hq, hf, dev, dt, ho=None, hfc=None):
     for n, lin in dense:
         W = lin.weight.float()[None]
         Hc, mu, _ = S[n].centred(0, 1)
-        o, Wh, er = convert_group(W, Hc, mu, a.rank, 0.01)
+        o, Wh, er = convert_group(W, Hc, mu, a.rank, 0.01, a.cd)
         sd[n] = to_state(o, pack3)
         errs[n] = {"main": float(er["main"][0]), "adapter": float(er["adapter"][0])}
         if a.frank:
@@ -455,6 +455,7 @@ def main(argv=None):
                     "layer's pooled one, with weight pool*d / (pool*d + the expert's tokens); 0 = off")
     ap.add_argument("--frank", type=int, default=0, help="rank of a closed-form float adapter on every ternary "
                     "matrix, on top of the ternary one; 0 = off")
+    ap.add_argument("--cd", type=int, default=0, help="sweeps of greedy coordinate descent on the trits after GPTQ (ttfconv.q38.convert.cd_b); 0 = off")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--threads", type=int, default=0)
     a = ap.parse_args(argv)
@@ -471,7 +472,7 @@ def main(argv=None):
     slim = raw.get("share_expert_swiglu_limit_list") or [0] * cfg.num_hidden_layers
     meta = {k: getattr(a, k) for k in ("windows", "seq", "eval_windows", "rank", "seed", "no_fold")}
     meta["swiglu_limit"] = True
-    meta.update({k: getattr(a, k) for k in ("pool", "frank", "router_fit") if getattr(a, k)})
+    meta.update({k: getattr(a, k) for k in ("pool", "frank", "router_fit", "cd") if getattr(a, k)})
     mp = os.path.join(a.out, "meta.json")
     if os.path.exists(mp):
         assert json.load(open(mp)) == meta, "OUT was started with other settings"
